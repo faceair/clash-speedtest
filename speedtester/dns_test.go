@@ -291,8 +291,11 @@ proxies:
 		t.Fatalf("write config failed: %v", err)
 	}
 
-	st := &SpeedTester{config: &Config{ConfigPaths: configPath, FilterRegex: ".*"}}
-	proxies, err := st.LoadProxies()
+	st := &SpeedTester{
+		config:      &Config{ConfigPaths: configPath, FilterRegex: ".*"},
+		configProxy: newConfigProxyResolver(),
+	}
+	proxies, _, err := st.LoadProxies()
 	if err != nil {
 		t.Fatalf("LoadProxies failed: %v", err)
 	}
