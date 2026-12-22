@@ -7,6 +7,7 @@ Features:
 2. 支持 Proxies 和 Proxy Provider 中定义的全部类型代理节点，兼容性跟 Mihomo 一致
 3. 不依赖额外的 Clash/Mihomo 进程实例，单一工具即可完成测试
 4. 代码简单而且开源，不发布构建好的二进制文件，保证你的节点安全
+5. 支持读取配置中的 `dns` 段（包括 `proxy-server-nameserver` / `proxy-server-nameserver-policy`），测速时按配置解析节点服务器域名
 
 <img width="1346" height="682" alt="Image" src="https://github.com/user-attachments/assets/9fea1d47-251f-4c49-b059-05b5962d4e72" />
 
