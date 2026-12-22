@@ -10,6 +10,8 @@ import (
 	"github.com/metacubex/mihomo/config"
 	C "github.com/metacubex/mihomo/constant"
 	mdns "github.com/metacubex/mihomo/dns"
+	// config.ParseRawConfig calls a go:linkname target defined in hub/executor.
+	_ "github.com/metacubex/mihomo/hub/executor"
 )
 
 // proxyDNS holds the DNS resolver built from a config file's top-level `dns` section.
