@@ -2,6 +2,7 @@ package speedtester
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -11,6 +12,8 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"runtime/debug"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,6 +21,7 @@ import (
 
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/provider"
+	"github.com/metacubex/mihomo/common/convert"
 	"github.com/metacubex/mihomo/common/structure"
 	"github.com/metacubex/mihomo/constant"
 	"gopkg.in/yaml.v2"
@@ -48,9 +52,33 @@ const (
 	serverModeDirectDownload
 )
 
-// defaultFetchConfigUA returns the default User-Agent (mihomo kernel format) when none is set.
+// MihomoVersion reports the version of the bundled mihomo core. The core's own
+// constant.Version is only a placeholder that its release build replaces, so
+// the version of the module linked into this binary is the reliable source.
+func MihomoVersion() string {
+	buildInfo, ok := debug.ReadBuildInfo()
+	if !ok {
+		return constant.Version
+	}
+	for _, dep := range buildInfo.Deps {
+		if dep.Path != "github.com/metacubex/mihomo" {
+			continue
+		}
+		if dep.Replace != nil {
+			dep = dep.Replace
+		}
+		return strings.TrimPrefix(dep.Version, "v")
+	}
+	return constant.Version
+}
+
+// defaultFetchConfigUA returns the User-Agent the mihomo kernel itself sends
+// when it downloads a config, "clash.meta/" followed by its version (see the
+// default of global-ua in the kernel). Subscription servers pick the format,
+// and some the compatible nodes, from the client identity in it, so an
+// identity of this tool's own invention gets rejected.
 func defaultFetchConfigUA() string {
-	return constant.MihomoName + "/" + constant.Version
+	return "clash.meta/" + MihomoVersion()
 }
 
 func (st *SpeedTester) fetchConfigUA() string {
@@ -60,18 +88,110 @@ func (st *SpeedTester) fetchConfigUA() string {
 	return defaultFetchConfigUA()
 }
 
-func (st *SpeedTester) fetchHTTPConfig(targetURL string) ([]byte, error) {
+// fetchedConfig is the content of a config together with the response details
+// needed to explain why nothing could be parsed out of it.
+type fetchedConfig struct {
+	body        []byte
+	status      string // http status line, empty for local files
+	contentType string
+}
+
+// httpStatusError marks a config download rejected because of its http status,
+// as opposed to a network failure. The excerpt quotes the server's explanation.
+type httpStatusError struct {
+	url     string
+	code    int
+	status  string
+	excerpt string
+}
+
+func (e *httpStatusError) Error() string {
+	message := fmt.Sprintf("fetch %s failed: unexpected http status %s", e.url, e.status)
+	if e.excerpt != "" {
+		message += ", response: " + e.excerpt
+	}
+	return message
+}
+
+const (
+	// maxErrorExcerptBytes bounds how much of an error response is read and
+	// maxErrorExcerptRunes how much of it is quoted.
+	maxErrorExcerptBytes = 2048
+	maxErrorExcerptRunes = 200
+)
+
+var (
+	htmlTagRegexp     = regexp.MustCompile(`<[^>]*>`)
+	jsonUnicodeRegexp = regexp.MustCompile(`\\u[0-9a-fA-F]{4}`)
+)
+
+// errorExcerpt quotes the start of an error response so the server's own
+// explanation, often the only hint about what it dislikes, shows up in the
+// warning. Markup and layout are dropped to keep it readable on one line.
+func errorExcerpt(body []byte) string {
+	text := htmlTagRegexp.ReplaceAllString(string(body), " ")
+	text = jsonUnicodeRegexp.ReplaceAllStringFunc(text, func(escape string) string {
+		code, _ := strconv.ParseUint(escape[2:], 16, 32)
+		return string(rune(code))
+	})
+	text = strings.Join(strings.Fields(text), " ")
+	if runes := []rune(text); len(runes) > maxErrorExcerptRunes {
+		text = string(runes[:maxErrorExcerptRunes]) + "..."
+	}
+	return text
+}
+
+func (st *SpeedTester) fetchHTTPConfig(targetURL string) (*fetchedConfig, error) {
 	req, err := http.NewRequest(http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("User-Agent", st.fetchConfigUA())
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := st.httpClient.Do(req)
 	if err != nil {
-		return nil, err
+		if resp, err = st.fetchViaSystemProxy(req, err); err != nil {
+			return nil, err
+		}
 	}
 	defer resp.Body.Close()
-	return io.ReadAll(resp.Body)
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		excerpt, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorExcerptBytes))
+		return nil, &httpStatusError{
+			url:     targetURL,
+			code:    resp.StatusCode,
+			status:  resp.Status,
+			excerpt: errorExcerpt(excerpt),
+		}
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, fmt.Errorf("read response of %s failed: %w", targetURL, err)
+	}
+	return &fetchedConfig{
+		body:        body,
+		status:      resp.Status,
+		contentType: resp.Header.Get("Content-Type"),
+	}, nil
+}
+
+// fetchViaSystemProxy retries a failed download through the proxy the system
+// is configured with, as some urls are only reachable that way. It returns the
+// original failure when there is no such proxy, and both failures when the
+// proxy does not help either.
+func (st *SpeedTester) fetchViaSystemProxy(req *http.Request, directErr error) (*http.Response, error) {
+	proxyURL := st.configProxy.systemProxy(req.URL)
+	if proxyURL == nil {
+		return nil, directErr
+	}
+	log.Printf("direct download failed (%v), retrying through the system proxy %s", directErr, proxyURL.Host)
+
+	client := st.systemProxyClient(proxyURL)
+	defer client.CloseIdleConnections()
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("%w (also tried through the system proxy %s: %v)", directErr, proxyURL.Host, err)
+	}
+	return resp, nil
 }
 
 type serverTarget struct {
@@ -81,13 +201,13 @@ type serverTarget struct {
 }
 
 type SpeedTester struct {
-	config           *Config
-	blockedNodes     []string
-	blockedNodeCount int
-	serverMode       serverMode
-	serverBaseURL    string
-	downloadURL      string
-	mode             SpeedMode
+	config        *Config
+	configProxy   *configProxyResolver
+	httpClient    *http.Client // used to download configs, see newConfigHTTPClient
+	serverMode    serverMode
+	serverBaseURL string
+	downloadURL   string
+	mode          SpeedMode
 }
 
 func New(config *Config) (*SpeedTester, error) {
@@ -115,8 +235,11 @@ func New(config *Config) (*SpeedTester, error) {
 		mode = SpeedModeDownload
 	}
 	config.Mode = mode
+	configProxy := newConfigProxyResolver()
 	return &SpeedTester{
 		config:        config,
+		configProxy:   configProxy,
+		httpClient:    newConfigHTTPClient(configProxy),
 		serverMode:    target.mode,
 		serverBaseURL: target.baseURL,
 		downloadURL:   target.downloadURL,
@@ -170,142 +293,292 @@ type RawConfig struct {
 	Proxies   []map[string]any          `yaml:"proxies"`
 }
 
-func (st *SpeedTester) LoadProxies() (map[string]*CProxy, error) {
+// warningList collects the non fatal problems met while loading configs.
+type warningList struct {
+	items []string
+}
+
+func (w *warningList) add(format string, args ...any) {
+	w.items = append(w.items, fmt.Sprintf(format, args...))
+}
+
+// LoadProxies collects the proxies to test from every configured source.
+//
+// Problems that only affect part of a source, such as a node the kernel cannot
+// parse, are reported as warnings instead of aborting the load. err is reserved
+// for mistakes that make loading impossible, like an invalid -f regex.
+func (st *SpeedTester) LoadProxies() (map[string]*CProxy, []string, error) {
+	filterRegexp, err := regexp.Compile(st.config.FilterRegex)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid filter regex %q: %w", st.config.FilterRegex, err)
+	}
+
 	allProxies := make(map[string]*CProxy)
-	st.blockedNodes = make([]string, 0)
-	st.blockedNodeCount = 0
-
+	warnings := &warningList{}
 	for configPath := range strings.SplitSeq(st.config.ConfigPaths, ",") {
-		var body []byte
-		var err error
-		if strings.HasPrefix(configPath, "http") {
-			body, err = st.fetchHTTPConfig(strings.TrimSpace(configPath))
-			if err != nil {
-				log.Printf("failed to fetch config: %s", err)
-				continue
-			}
-		} else {
-			body, err = os.ReadFile(configPath)
-		}
-		if err != nil {
-			log.Printf("failed to read config: %s", err)
-			continue
-		}
-
-		rawCfg := &RawConfig{
-			Proxies: []map[string]any{},
-		}
-		if err := yaml.Unmarshal(body, rawCfg); err != nil {
-			return nil, fmt.Errorf("unable to parse config at path %s: %w, body: %s", configPath, err, body)
-		}
-		configDNS, err := newProxyDNS(body)
-		if err != nil {
-			log.Printf("failed to initialize dns config for %s: %s, fallback to system dns", configPath, err)
-			configDNS = nil
-		}
-		proxies := make(map[string]*CProxy)
-		proxiesConfig := rawCfg.Proxies
-		providersConfig := rawCfg.Providers
-
-		for i, config := range proxiesConfig {
-			proxy, err := adapter.ParseProxy(config)
-			if err != nil {
-				return nil, fmt.Errorf("proxy %d: %w", i, err)
-			}
-
-			if _, exist := proxies[proxy.Name()]; exist {
-				return nil, fmt.Errorf("proxy %s is the duplicate name", proxy.Name())
-			}
-			proxies[proxy.Name()] = &CProxy{Proxy: proxy, Config: config, dns: configDNS}
-		}
-		for name, config := range providersConfig {
-			if name == provider.ReservedName {
-				return nil, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
-			}
-			pd, err := provider.ParseProxyProvider(name, config, nil)
-			if err != nil {
-				return nil, fmt.Errorf("parse proxy provider %s error: %w", name, err)
-			}
-			if err := pd.Initial(); err != nil {
-				log.Printf("initial proxy provider %s error: %s", pd.Name(), err)
-				continue
-			}
-
-			body, err = st.fetchHTTPConfig(config["url"].(string))
-			if err != nil {
-				log.Printf("failed to fetch config: %s", err)
-				continue
-			}
-			pdRawCfg := &RawConfig{
-				Proxies: []map[string]any{},
-			}
-			if err := yaml.Unmarshal(body, pdRawCfg); err != nil {
-				return nil, fmt.Errorf("unable to parse config: %w, body: %s", err, body)
-			}
-			pdProxies := make(map[string]map[string]any)
-			for _, pdProxy := range pdRawCfg.Proxies {
-				if pdProxy["name"] == nil || pdProxy["server"] == nil {
-					continue
-				}
-				pdProxies[pdProxy["name"].(string)] = pdProxy
-			}
-			for _, proxy := range pd.Proxies() {
-				proxies[fmt.Sprintf("[%s] %s", name, proxy.Name())] = &CProxy{
-					Proxy:  proxy,
-					Config: pdProxies[proxy.Name()],
-					dns:    configDNS,
-				}
-			}
-		}
-		for k, p := range proxies {
-			switch p.Type() {
-			case constant.Shadowsocks, constant.ShadowsocksR, constant.Snell, constant.Socks5, constant.Http,
-				constant.Vmess, constant.Vless, constant.Trojan, constant.Hysteria, constant.Hysteria2,
-				constant.WireGuard, constant.Tuic, constant.Ssh, constant.Mieru, constant.AnyTLS, constant.Sudoku:
-			default:
-				continue
-			}
-			if server, ok := p.Config["server"]; ok {
-				p.Config["server"] = convertMappedIPv6ToIPv4(server.(string))
-			}
-			if _, ok := allProxies[k]; !ok {
-				allProxies[k] = p
+		for name, proxy := range st.loadConfig(configPath, warnings) {
+			if _, exist := allProxies[name]; !exist {
+				allProxies[name] = proxy
 			}
 		}
 	}
+	warnings.items = append(warnings.items, st.configProxy.takeNotes()...)
 
-	filterRegexp := regexp.MustCompile(st.config.FilterRegex)
 	var blockKeywords []string
-	if st.config.BlockRegex != "" {
-		for _, keyword := range strings.Split(st.config.BlockRegex, "|") {
-			keyword = strings.TrimSpace(keyword)
-			if keyword != "" {
-				blockKeywords = append(blockKeywords, strings.ToLower(keyword))
-			}
+	for _, keyword := range strings.Split(st.config.BlockRegex, "|") {
+		if keyword = strings.ToLower(strings.TrimSpace(keyword)); keyword != "" {
+			blockKeywords = append(blockKeywords, keyword)
 		}
 	}
 
 	filteredProxies := make(map[string]*CProxy)
-	for name := range allProxies {
-		shouldBlock := false
-		if len(blockKeywords) > 0 {
-			lowerName := strings.ToLower(name)
-			for _, keyword := range blockKeywords {
-				if strings.Contains(lowerName, keyword) {
-					shouldBlock = true
-					break
+	for name, proxy := range allProxies {
+		if !nameBlocked(name, blockKeywords) && filterRegexp.MatchString(name) {
+			filteredProxies[name] = proxy
+		}
+	}
+	if len(filteredProxies) == 0 && len(allProxies) > 0 {
+		warnings.add("the filters -f %q and -b %q match none of the %d loaded proxies", st.config.FilterRegex, st.config.BlockRegex, len(allProxies))
+	}
+	return deduplicateProxies(filteredProxies), warnings.items, nil
+}
+
+// loadConfig loads the proxies declared by one entry of ConfigPaths, which is a
+// local file or an http(s) url.
+func (st *SpeedTester) loadConfig(configPath string, warnings *warningList) map[string]*CProxy {
+	configPath = strings.TrimSpace(configPath)
+	fetched, err := st.readConfig(configPath)
+	if err != nil {
+		warnings.add("failed to load config %s: %v%s", configPath, err, st.fetchHint(configPath, err))
+		return nil
+	}
+
+	rawCfg, converted, err := parseConfig(configPath, fetched)
+	if err != nil {
+		warnings.add("%v", err)
+		return nil
+	}
+	if converted {
+		warnings.add("config %s is not clash yaml, its share links were parsed instead", configPath)
+	}
+
+	var configDNS *proxyDNS
+	if !converted {
+		configDNS, err = newProxyDNS(fetched.body)
+		if err != nil {
+			log.Printf("failed to initialize dns config for %s: %s, fallback to system dns", configPath, err)
+			configDNS = nil
+		}
+	}
+
+	proxies := make(map[string]*CProxy)
+	addProxies(rawCfg.Proxies, configDNS, proxies, warnings)
+	st.addProviderProxies(rawCfg.Providers, configDNS, proxies, warnings)
+	return proxies
+}
+
+// readConfig loads one config source, a local file or an http(s) url.
+func (st *SpeedTester) readConfig(configPath string) (*fetchedConfig, error) {
+	if strings.HasPrefix(configPath, "http") {
+		return st.fetchHTTPConfig(configPath)
+	}
+	body, err := os.ReadFile(configPath)
+	if err != nil {
+		return nil, err
+	}
+	return &fetchedConfig{body: body}, nil
+}
+
+// fetchHint names the usual cause of a failed config download so the warning
+// also says what to do about it.
+func (st *SpeedTester) fetchHint(configPath string, err error) string {
+	if !strings.HasPrefix(configPath, "http") {
+		return ""
+	}
+	var statusErr *httpStatusError
+	if errors.As(err, &statusErr) {
+		switch statusErr.code {
+		case http.StatusForbidden, http.StatusNotAcceptable, http.StatusUnsupportedMediaType,
+			http.StatusUnprocessableEntity, http.StatusUpgradeRequired:
+			// Subscription servers choose the format, and some the compatible
+			// nodes, from the client identity in the User-Agent.
+			return " (the server picks the format and the nodes from the User-Agent, pass a current client one with -ua, e.g. mihomo/" + MihomoVersion() + ")"
+		}
+		return ""
+	}
+	target, parseErr := url.Parse(configPath)
+	if parseErr != nil || st.configProxy.inUse(target) {
+		return ""
+	}
+	return " (if this url is only reachable through a proxy, set HTTPS_PROXY, or turn on the proxy client's system proxy or TUN mode)"
+}
+
+// parseConfig extracts the proxy declarations from one config document.
+//
+// The document is normally Clash YAML, but subscriptions frequently answer with
+// a base64 list of share links instead, so that format is accepted too, the
+// same way mihomo's own proxy provider parser does. Content of the document is
+// never reported: it holds node credentials.
+func parseConfig(configPath string, fetched *fetchedConfig) (rawCfg *RawConfig, converted bool, err error) {
+	rawCfg = &RawConfig{Proxies: []map[string]any{}}
+	yamlErr := yaml.Unmarshal(fetched.body, rawCfg)
+	if yamlErr == nil {
+		if len(rawCfg.Proxies) > 0 || len(rawCfg.Providers) > 0 {
+			return rawCfg, false, nil
+		}
+		keys := "none"
+		if topLevel := topLevelKeys(fetched.body); len(topLevel) > 0 {
+			keys = strings.Join(topLevel, ", ")
+		}
+		return nil, false, fmt.Errorf("no proxies found in config %s (%s, top-level keys: %s)", configPath, describeConfigBody(fetched), keys)
+	}
+	proxies, convertErr := convert.ConvertsV2Ray(fetched.body)
+	if convertErr != nil {
+		return nil, false, fmt.Errorf("unable to parse config %s as clash yaml (%v) or as share links, %s", configPath, yamlErr, describeConfigBody(fetched))
+	}
+	return &RawConfig{Proxies: proxies}, true, nil
+}
+
+// describeConfigBody summarises what a config source returned without quoting
+// its content.
+func describeConfigBody(fetched *fetchedConfig) string {
+	size := fmt.Sprintf("%d bytes", len(fetched.body))
+	if len(fetched.body) == 0 {
+		size += " (empty)"
+	}
+	if fetched.status == "" {
+		return "local file, " + size
+	}
+	if fetched.contentType != "" {
+		size += ", content-type " + fetched.contentType
+	}
+	return "http " + fetched.status + ", " + size
+}
+
+// topLevelKeys lists the keys of a YAML or JSON document so an unexpected
+// config can be recognised without printing its content.
+func topLevelKeys(body []byte) []string {
+	document := make(map[string]any)
+	if err := yaml.Unmarshal(body, &document); err != nil {
+		return nil
+	}
+	keys := make([]string, 0, len(document))
+	for key := range document {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// addProxies parses the entries of a proxies list into proxies. Entries the
+// kernel cannot parse are skipped with a warning, so a single broken node does
+// not hide the rest of a subscription.
+func addProxies(proxyConfigs []map[string]any, configDNS *proxyDNS, proxies map[string]*CProxy, warnings *warningList) {
+	for i, proxyConfig := range proxyConfigs {
+		name, _ := proxyConfig["name"].(string)
+		if name == "" {
+			name = fmt.Sprintf("proxy %d", i)
+		}
+		proxy, err := adapter.ParseProxy(proxyConfig)
+		if err != nil {
+			warnings.add("skip proxy %s: %v", name, err)
+			continue
+		}
+		if !isTestableProxy(proxy) {
+			continue
+		}
+		if _, exist := proxies[proxy.Name()]; exist {
+			warnings.add("skip proxy %s: duplicate name", proxy.Name())
+			continue
+		}
+		normalizeProxyServer(proxyConfig)
+		proxies[proxy.Name()] = &CProxy{Proxy: proxy, Config: proxyConfig, dns: configDNS}
+	}
+}
+
+// addProviderProxies adds the nodes of every proxy provider in the config.
+// The kernel fetches and filters the provider, then its document is fetched
+// again to recover the raw entries needed for the output file.
+func (st *SpeedTester) addProviderProxies(providersConfig map[string]map[string]any, configDNS *proxyDNS, proxies map[string]*CProxy, warnings *warningList) {
+	for name, config := range providersConfig {
+		if name == provider.ReservedName {
+			warnings.add("skip proxy provider %s: the name is reserved by the kernel", name)
+			continue
+		}
+		pd, err := provider.ParseProxyProvider(name, config, nil)
+		if err != nil {
+			warnings.add("skip proxy provider %s: %v", name, err)
+			continue
+		}
+		if err := pd.Initial(); err != nil {
+			warnings.add("skip proxy provider %s: %v", name, err)
+			continue
+		}
+
+		providerProxies := make(map[string]map[string]any)
+		if providerURL, _ := config["url"].(string); providerURL != "" {
+			fetched, err := st.fetchHTTPConfig(providerURL)
+			if err != nil {
+				warnings.add("skip proxy provider %s: %v%s", name, err, st.fetchHint(providerURL, err))
+				continue
+			}
+			rawCfg, _, err := parseConfig(providerURL, fetched)
+			if err != nil {
+				warnings.add("skip proxy provider %s: %v", name, err)
+				continue
+			}
+			for _, providerProxy := range rawCfg.Proxies {
+				if providerProxy["name"] == nil || providerProxy["server"] == nil {
+					continue
+				}
+				if providerName, ok := providerProxy["name"].(string); ok {
+					providerProxies[providerName] = providerProxy
 				}
 			}
 		}
-
-		if shouldBlock {
-			continue
-		}
-		if filterRegexp.MatchString(name) {
-			filteredProxies[name] = allProxies[name]
+		for _, proxy := range pd.Proxies() {
+			if !isTestableProxy(proxy) {
+				continue
+			}
+			key := fmt.Sprintf("[%s] %s", name, proxy.Name())
+			if _, exist := proxies[key]; exist {
+				warnings.add("skip proxy %s: duplicate name", key)
+				continue
+			}
+			providerConfig := providerProxies[proxy.Name()]
+			normalizeProxyServer(providerConfig)
+			proxies[key] = &CProxy{Proxy: proxy, Config: providerConfig, dns: configDNS}
 		}
 	}
-	return deduplicateProxies(filteredProxies), nil
+}
+
+// isTestableProxy reports whether a parsed proxy is a real outbound node.
+// Everything the kernel can parse is testable except its built-in adapters, so
+// outbound types added by newer kernels are supported automatically.
+func isTestableProxy(proxy constant.Proxy) bool {
+	switch proxy.Type() {
+	case constant.Direct, constant.Reject, constant.RejectDrop, constant.Compatible,
+		constant.Pass, constant.PassRule, constant.Rematch, constant.Dns:
+		return false
+	}
+	return true
+}
+
+func normalizeProxyServer(proxyConfig map[string]any) {
+	if server, ok := proxyConfig["server"].(string); ok {
+		proxyConfig["server"] = convertMappedIPv6ToIPv4(server)
+	}
+}
+
+// nameBlocked reports whether a proxy name contains one of the -b keywords.
+func nameBlocked(name string, blockKeywords []string) bool {
+	lowerName := strings.ToLower(name)
+	for _, keyword := range blockKeywords {
+		if strings.Contains(lowerName, keyword) {
+			return true
+		}
+	}
+	return false
 }
 
 func deduplicateProxies(proxies map[string]*CProxy) map[string]*CProxy {

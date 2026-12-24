@@ -54,6 +54,7 @@ type tuiModel struct {
 	resultsDirty   bool
 	flushScheduled bool
 	detailHeight   int
+	warnings       []string
 	perf           *perfTracker
 }
 
@@ -125,8 +126,15 @@ func NewTUIModel(mode speedtester.SpeedMode, totalProxies int, resultChannel cha
 		resultsDirty:   false,
 		flushScheduled: false,
 		detailHeight:   0,
+		warnings:       nil,
 		perf:           newPerfTracker(),
 	}
+}
+
+// SetWarnings attaches the warnings met while loading the configs, they are
+// shown below the results table.
+func (m *tuiModel) SetWarnings(warnings []string) {
+	m.warnings = warnings
 }
 
 // Init initializes the TUI model
@@ -294,6 +302,9 @@ func (m tuiModel) View() string {
 	}
 	if detailView != "" {
 		sections = append(sections, "", detailView)
+	}
+	if warningView := m.warningsView(); warningView != "" {
+		sections = append(sections, "", warningView)
 	}
 	helpView := m.help.view()
 	if helpView != "" {

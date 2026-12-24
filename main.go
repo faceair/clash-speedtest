@@ -51,7 +51,7 @@ var (
 	renameTemplate    = flag.String("rename-template", "", "name template for renaming (Go text/template). Placeholders: {{.Flag}}, {{.CountryCode}}, {{.Index}}, {{.Direction}}, {{.Speed}}, {{.SpeedUnit}}, {{.LatencyMs}}, {{.DownloadSpeedMBps}}, {{.UploadSpeedMBps}}. Empty = default format")
 	fastMode          = flag.Bool("fast", false, "fast mode (alias for --speed-mode fast)")
 	versionFlag       = flag.Bool("v", false, "show version information")
-	userAgent         = flag.String("ua", "", "User-Agent for fetching config from http(s) URL (default: mihomo kernel UA, e.g. mihomo/1.10.0)")
+	userAgent         = flag.String("ua", "", "User-Agent for fetching config from http(s) URL (default: the mihomo kernel one, clash.meta/<version>)")
 )
 
 func main() {
@@ -60,7 +60,7 @@ func main() {
 
 	// Handle version flag
 	if *versionFlag {
-		fmt.Printf("clash-speedtest version %s (commit %s)\n", version, commit)
+		fmt.Printf("clash-speedtest version %s (commit %s), mihomo v%s\n", version, commit, speedtester.MihomoVersion())
 		os.Exit(0)
 	}
 
@@ -104,12 +104,21 @@ func main() {
 		log.Fatalf("create early stopper failed: %s", err)
 	}
 
-	allProxies, err := speedTester.LoadProxies()
+	allProxies, warnings, err := speedTester.LoadProxies()
 	if err != nil {
 		log.Fatalf("load proxies failed: %s", err)
 	}
+	if len(allProxies) == 0 {
+		// Nothing would be tested, so say why instead of opening an empty TUI.
+		printWarnings(warnings, maxPrintedWarnings)
+		log.Fatalln("no proxies loaded, nothing to test")
+	}
 
 	outputMode := output.DetermineOutputMode(output.IsTerminalFile)
+
+	if outputMode == output.OutputModeTSV {
+		printWarnings(warnings, maxPrintedWarnings)
+	}
 
 	var tsvWriter *output.TSVWriter
 	if outputMode == output.OutputModeTSV {
@@ -152,14 +161,18 @@ func main() {
 		}
 
 		// Create and run TUI
+		model := tui.NewTUIModel(effectiveMode, len(allProxies), resultChannel)
+		model.SetWarnings(warnings)
 		p := tea.NewProgram(
-			tui.NewTUIModel(effectiveMode, len(allProxies), resultChannel),
+			model,
 			tea.WithAltScreen(),
 			tea.WithMouseAllMotion(),
 		)
 		if _, err := p.Run(); err != nil {
 			log.Fatalf("TUI failed: %s", err)
 		}
+		// The TUI only shows the first warnings, repeat the complete list once its screen is gone.
+		printWarnings(warnings, maxPrintedWarnings)
 
 		if !collectResults {
 			return
@@ -193,6 +206,19 @@ func main() {
 			log.Fatalf("save config file failed: %s", err)
 		}
 		fmt.Printf("\nsave config file to: %s\n", *outputPath)
+	}
+}
+
+// maxPrintedWarnings keeps a subscription full of broken nodes from flooding
+// the terminal.
+const maxPrintedWarnings = 20
+
+func printWarnings(warnings []string, limit int) {
+	for _, warning := range warnings[:min(len(warnings), limit)] {
+		log.Printf("warning: %s", warning)
+	}
+	if remaining := len(warnings) - limit; remaining > 0 {
+		log.Printf("warning: ... and %d more", remaining)
 	}
 }
 
