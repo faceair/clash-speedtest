@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"slices"
 	"strings"
 	"sync"
@@ -145,8 +146,12 @@ func TestLoadProxiesHintsAtUserAgentOnRejection(t *testing.T) {
 
 func TestDefaultFetchConfigUA(t *testing.T) {
 	version := MihomoVersion()
-	if version == "" || version == constant.Version {
-		t.Fatalf("expected the real core version from the build info, got %q", version)
+	if info, ok := debug.ReadBuildInfo(); ok && len(info.Deps) > 0 {
+		if version == "" || version == constant.Version {
+			t.Fatalf("expected the real core version from the build info, got %q", version)
+		}
+	} else if version != constant.Version {
+		t.Fatalf("expected fallback core version %q without build info deps, got %q", constant.Version, version)
 	}
 	if got := defaultFetchConfigUA(); got != "clash.meta/"+version {
 		t.Fatalf("expected the mihomo kernel User-Agent, got %q", got)

@@ -25,6 +25,11 @@ func TestTransferSummaryAdd(t *testing.T) {
 	if len(summary.errors) != 1 {
 		t.Fatalf("expected duplicate errors to be deduplicated, got %d", len(summary.errors))
 	}
+	summary.add(&downloadResult{error: errorMessage + ", spent 100ms"})
+	summary.add(&downloadResult{error: errorMessage + ", spent 250ms"})
+	if len(summary.errors) != 1 {
+		t.Fatalf("expected errors differing only by spent duration to deduplicate, got %d: %q", len(summary.errors), summary.errors)
+	}
 
 	summary.add(&downloadResult{bytes: 100, duration: time.Second})
 	summary.add(&downloadResult{bytes: 50, duration: 2 * time.Second})
@@ -114,16 +119,20 @@ func TestDeduplicateProxies(t *testing.T) {
 			"node-a":           socksProxy("node_a"),
 			"node-a-duplicate": socksProxy("node_a"),
 			"node-b":           socksProxy("node_b"),
+			"node-c-upper":     {Config: map[string]any{"type": "SOCKS5", "server": "127.0.0.1", "port": 11080, "username": "node_c"}},
 			"numeric-user":     socksProxy(123),
 			"quoted-user":      socksProxy("123"),
 		}
 
 		results := deduplicateProxies(proxies)
-		if len(results) != 3 {
-			t.Fatalf("expected 3 distinct SOCKS5 users, got %d", len(results))
+		if len(results) != 4 {
+			t.Fatalf("expected 4 distinct SOCKS5 users, got %d", len(results))
 		}
 		if _, ok := results["node-b"]; !ok {
 			t.Fatal("expected the node with a different username to remain")
+		}
+		if _, ok := results["node-c-upper"]; !ok {
+			t.Fatal("expected uppercase SOCKS5 type with a different username to remain")
 		}
 		_, numericUser := results["numeric-user"]
 		_, quotedUser := results["quoted-user"]

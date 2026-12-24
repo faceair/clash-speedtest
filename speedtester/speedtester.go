@@ -625,7 +625,7 @@ func buildProxyDedupKey(proxy *CProxy) (proxyDedupKey, bool) {
 	}
 
 	key := proxyDedupKey{serverPort: fmt.Sprintf("%s:%s", server, port)}
-	if proxy.Config["type"] == "socks5" {
+	if proxyType, _ := proxy.Config["type"].(string); strings.EqualFold(proxyType, "socks5") {
 		// A SOCKS5 listener can route different usernames to different nodes.
 		var auth struct {
 			Username string `proxy:"username,omitempty"`
@@ -931,11 +931,19 @@ func (s *transferSummary) appendError(message string) {
 	if s.errorSeen == nil {
 		s.errorSeen = make(map[string]struct{})
 	}
-	if _, exists := s.errorSeen[message]; exists {
+	key := errorDedupKey(message)
+	if _, exists := s.errorSeen[key]; exists {
 		return
 	}
-	s.errorSeen[message] = struct{}{}
+	s.errorSeen[key] = struct{}{}
 	s.errors = append(s.errors, message)
+}
+
+func errorDedupKey(message string) string {
+	if idx := strings.LastIndex(message, ", spent "); idx >= 0 {
+		return message[:idx]
+	}
+	return message
 }
 
 func (s *transferSummary) averageDuration() time.Duration {
