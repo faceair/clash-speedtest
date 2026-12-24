@@ -655,6 +655,11 @@ func (st *SpeedTester) TestProxiesUntil(proxies map[string]*CProxy, tester func(
 	}
 }
 
+func (st *SpeedTester) TestProxy(name string, proxy *CProxy) *Result {
+	defer (*proxyDNS)(nil).apply()
+	return st.testProxy(name, proxy)
+}
+
 type Result struct {
 	ProxyName     string         `json:"proxy_name"`
 	ProxyType     string         `json:"proxy_type"`
