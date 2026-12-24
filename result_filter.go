@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/faceair/clash-speedtest/speedtester"
+	"github.com/faceair/clash-speedtest/unlock"
 )
 
 type resultFilter struct {
@@ -14,9 +15,10 @@ type resultFilter struct {
 	minDownloadSpeed float64
 	minUploadSpeed   float64
 	downloadSize     int
+	requireUnlock    []unlock.Platform
 }
 
-func newResultFilter(mode speedtester.SpeedMode) resultFilter {
+func newResultFilter(mode speedtester.SpeedMode, requireUnlock ...unlock.Platform) resultFilter {
 	return resultFilter{
 		mode:             mode,
 		maxLatency:       *maxLatency,
@@ -24,6 +26,7 @@ func newResultFilter(mode speedtester.SpeedMode) resultFilter {
 		minDownloadSpeed: *minDownloadSpeed * 1024 * 1024,
 		minUploadSpeed:   *minUploadSpeed * 1024 * 1024,
 		downloadSize:     *downloadSize,
+		requireUnlock:    requireUnlock,
 	}
 }
 
@@ -42,6 +45,9 @@ func (f resultFilter) Match(result *speedtester.Result) bool {
 		return false
 	}
 	if f.mode.UploadEnabled() && f.minUploadSpeed > 0 && result.UploadSpeed < f.minUploadSpeed {
+		return false
+	}
+	if !result.Unlock.UnlocksAll(f.requireUnlock) {
 		return false
 	}
 	if result.ProxyConfig == nil || result.ProxyConfig["name"] == nil || result.ProxyConfig["server"] == nil {

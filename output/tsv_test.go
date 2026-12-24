@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/faceair/clash-speedtest/speedtester"
+	"github.com/faceair/clash-speedtest/unlock"
 )
 
 func TestNewTSVWriter(t *testing.T) {
@@ -308,4 +309,33 @@ type errorWriter struct{}
 
 func (w *errorWriter) Write(p []byte) (n int, err error) {
 	return 0, errors.New("mock write error")
+}
+
+func TestTSVWriterWithUnlock(t *testing.T) {
+	var out strings.Builder
+	writer, err := NewTSVWriterWithUnlock(&out, speedtester.SpeedModeFast, true)
+	if err != nil {
+		t.Fatalf("NewTSVWriterWithUnlock failed: %v", err)
+	}
+	if got, want := out.String(), "序号\t节点名称\t类型\t延迟\t解锁\n"; got != want {
+		t.Fatalf("expected header %q, got %q", want, got)
+	}
+	out.Reset()
+	res := &speedtester.Result{
+		ProxyName: "JP Node",
+		ProxyType: "Trojan",
+		Latency:   120 * time.Millisecond,
+		Unlock: &unlock.CheckResult{
+			Results: []unlock.Result{
+				{Platform: unlock.PlatformNetflix, Status: unlock.StatusUnlocked, Region: "JP"},
+				{Platform: unlock.PlatformOpenAI, Status: unlock.StatusBlocked},
+			},
+		},
+	}
+	if err := writer.WriteRow(res, 0); err != nil {
+		t.Fatalf("WriteRow failed: %v", err)
+	}
+	if got, want := out.String(), "1.\tJP Node\tTrojan\t120ms\tNF:JP AI:✗\n"; got != want {
+		t.Fatalf("expected row %q, got %q", want, got)
+	}
 }

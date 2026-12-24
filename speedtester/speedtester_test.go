@@ -1,8 +1,18 @@
 package speedtester
 
 import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/metacubex/mihomo/adapter/outbound"
+	"github.com/metacubex/mihomo/constant"
 )
 
 func TestTransferSummaryAdd(t *testing.T) {
@@ -165,4 +175,141 @@ func TestDeduplicateProxies(t *testing.T) {
 			t.Fatalf("expected proxies to remain when server or port missing, got %d", len(results))
 		}
 	})
+}
+
+type stubProxy struct {
+	constant.Proxy
+	name string
+	dial func(ctx context.Context, metadata *constant.Metadata) (net.Conn, error)
+}
+
+func (p *stubProxy) Name() string                  { return p.name }
+func (p *stubProxy) Type() constant.AdapterType    { return constant.Shadowsocks }
+func (p *stubProxy) Addr() string                  { return "" }
+func (p *stubProxy) ProxyInfo() constant.ProxyInfo { return constant.ProxyInfo{} }
+func (p *stubProxy) DialContext(ctx context.Context, metadata *constant.Metadata) (constant.Conn, error) {
+	conn, err := p.dial(ctx, metadata)
+	if err != nil {
+		return nil, err
+	}
+	return outbound.NewConn(conn, p), nil
+}
+
+func TestLatencyProbeEarlyStopAndTimeoutCap(t *testing.T) {
+	if got := resolveLatencyProbeTimeout(10 * time.Second); got != latencyProbeMaxTimeout {
+		t.Fatalf("expected probe timeout capped at %v, got %v", latencyProbeMaxTimeout, got)
+	}
+	if got := resolveLatencyProbeTimeout(0); got != latencyProbeMaxTimeout {
+		t.Fatalf("expected zero max-latency to use %v, got %v", latencyProbeMaxTimeout, got)
+	}
+	if got := resolveLatencyProbeTimeout(800 * time.Millisecond); got != 800*time.Millisecond {
+		t.Fatalf("expected 800ms probe timeout, got %v", got)
+	}
+
+	var calls atomic.Int32
+	proxy := &stubProxy{
+		name: "dead",
+		dial: func(context.Context, *constant.Metadata) (net.Conn, error) {
+			calls.Add(1)
+			return nil, errors.New("connection refused")
+		},
+	}
+	st := &SpeedTester{
+		config:      &Config{MaxLatency: 5 * time.Second, Parallel: 1},
+		downloadURL: "http://127.0.0.1:1/test",
+		mode:        SpeedModeFast,
+	}
+	res := st.testLatency(context.Background(), proxy, st.config.MaxLatency, nil)
+	if calls.Load() != latencyEarlyStopFailures {
+		t.Fatalf("expected dead node probe to stop after %d failures, got %d", latencyEarlyStopFailures, calls.Load())
+	}
+	if res.packetLoss != 100 {
+		t.Fatalf("expected 100%% packet loss, got %v", res.packetLoss)
+	}
+	if res.lastError == "" {
+		t.Fatal("expected lastError to be populated when all probes fail")
+	}
+}
+
+func TestTestProxiesUntilParallelOrderingAndEarlyStop(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	var inFlight, maxInFlight atomic.Int32
+	dialer := &net.Dialer{}
+	addr := srv.Listener.Addr().String()
+	makeLocalProxy := func(name string, delay time.Duration) *CProxy {
+		return &CProxy{
+			Proxy: &stubProxy{
+				name: name,
+				dial: func(ctx context.Context, _ *constant.Metadata) (net.Conn, error) {
+					cur := inFlight.Add(1)
+					for {
+						prev := maxInFlight.Load()
+						if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+							break
+						}
+					}
+					defer inFlight.Add(-1)
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-time.After(delay):
+					}
+					return dialer.DialContext(ctx, "tcp", addr)
+				},
+			},
+			Config: map[string]any{"name": name},
+		}
+	}
+
+	proxies := map[string]*CProxy{
+		"a": makeLocalProxy("a", 25*time.Millisecond),
+		"b": makeLocalProxy("b", 10*time.Millisecond),
+		"c": makeLocalProxy("c", 5*time.Millisecond),
+	}
+	st := &SpeedTester{
+		config:      &Config{MaxLatency: time.Second, Parallel: 3},
+		downloadURL: srv.URL,
+		mode:        SpeedModeFast,
+	}
+
+	var order []string
+	st.TestProxiesUntil(proxies, func(res *Result) bool {
+		order = append(order, res.ProxyName)
+		return true
+	})
+	want := []string{"a", "b", "c"}
+	if !slices.Equal(order, want) {
+		t.Fatalf("expected deterministic order %v, got %v", want, order)
+	}
+	if maxInFlight.Load() < 2 {
+		t.Fatalf("expected parallel execution with maxInFlight >= 2, got %d", maxInFlight.Load())
+	}
+
+	order = nil
+	st.TestProxiesUntil(proxies, func(res *Result) bool {
+		order = append(order, res.ProxyName)
+		return false
+	})
+	if !slices.Equal(order, []string{"a"}) {
+		t.Fatalf("expected early stop after first emitted item, got %v", order)
+	}
+}
+
+func TestGroupProxiesByDNSContiguousOrder(t *testing.T) {
+	dns1, dns2 := &proxyDNS{}, &proxyDNS{}
+	batches := groupProxiesByDNS(map[string]*CProxy{
+		"a": {dns: dns1},
+		"b": {dns: dns2},
+		"c": {dns: dns1},
+	})
+	if len(batches) != 3 {
+		t.Fatalf("expected 3 contiguous DNS batches, got %d", len(batches))
+	}
+	if batches[0].items[0].name != "a" || batches[1].items[0].name != "b" || batches[2].items[0].name != "c" {
+		t.Fatalf("expected global order a, b, c, got %+v", batches)
+	}
 }

@@ -3,6 +3,7 @@ package speedtester
 import (
 	"log"
 	"strings"
+	"sync"
 
 	"github.com/metacubex/mihomo/common/orderedmap"
 	"github.com/metacubex/mihomo/component/resolver"
@@ -13,6 +14,10 @@ import (
 	// config.ParseRawConfig calls a go:linkname target defined in hub/executor.
 	_ "github.com/metacubex/mihomo/hub/executor"
 )
+
+// proxyDNSMu serializes mutations to mihomo's global DNS resolver slots across
+// test batches and single-proxy calls.
+var proxyDNSMu sync.Mutex
 
 // proxyDNS holds the DNS resolver built from a config file's top-level `dns` section.
 // Parsing is delegated to mihomo's own config.UnmarshalRawConfig / config.ParseRawConfig

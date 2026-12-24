@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/faceair/clash-speedtest/speedtester"
+	"github.com/faceair/clash-speedtest/unlock"
 )
 
 func TestTUIModelDetailPanelToggle(t *testing.T) {
@@ -223,5 +224,26 @@ func TestDetailPanelHeightUpdatesOnSelectionChange(t *testing.T) {
 	}
 	if initialHeight == updatedHeight {
 		t.Fatalf("expected table height to change after detail content update: initial=%d updated=%d", initialHeight, updatedHeight)
+	}
+}
+
+func TestBuildDetailContentShowsLatencyErrorAndUnlock(t *testing.T) {
+	result := &speedtester.Result{
+		ProxyName:    "JP Node",
+		ProxyType:    "Trojan",
+		LatencyError: "dial tcp: lookup failed",
+		Unlock: &unlock.CheckResult{
+			Results: []unlock.Result{
+				{Platform: unlock.PlatformNetflix, Status: unlock.StatusUnlocked, Region: "JP"},
+				{Platform: unlock.PlatformClaude, Status: unlock.StatusBlocked, Reason: "unsupported region"},
+			},
+		},
+	}
+	content := buildDetailContent(result, 80, speedtester.SpeedModeFast)
+	if !strings.Contains(content, "Latency Error: dial tcp: lookup failed") {
+		t.Fatalf("expected latency error in detail view, got %q", content)
+	}
+	if !strings.Contains(content, "Netflix: unlocked (JP)") || !strings.Contains(content, "Claude: blocked - unsupported region") {
+		t.Fatalf("expected unlock details in detail view, got %q", content)
 	}
 }

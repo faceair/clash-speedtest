@@ -15,7 +15,7 @@ func (m *tuiModel) updateTableLayout() {
 	}
 	start := time.Now()
 	defer m.perf.record(perfEventLayout, len(m.results), start)
-	columns := buildColumns(addSortIndicators(m.baseHeaders, m.sortColumn, m.sortAscending), m.windowWidth, m.mode)
+	columns := buildColumns(addSortIndicators(m.baseHeaders, m.sortColumn, m.sortAscending), m.windowWidth, m.mode, m.showUnlock)
 	m.table.SetColumns(columns)
 	m.table.SetWidth(m.windowWidth)
 	m.help.setWidth(m.windowWidth)

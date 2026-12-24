@@ -117,3 +117,26 @@ func TestGenerateNodeNameFromTemplateFastModeLatencyField(t *testing.T) {
 		t.Errorf("Expected %s, got %s", expected, name)
 	}
 }
+
+func TestGenerateNodeNameFromTemplateOriginalNameAndUnlock(t *testing.T) {
+	nameCount := make(map[string]int)
+	name, err := GenerateNodeNameFromTemplate(
+		"{{.OriginalName}} | {{.Direction}} {{.Speed}}{{.SpeedUnit}} {{.Unlock}}",
+		"JP",
+		50*time.Millisecond,
+		12*1024*1024,
+		0,
+		nameCount,
+		NodeNameData{
+			OriginalName: "Tokyo IEPL 01",
+			Unlock:       "NF:JP AI:JP",
+		},
+	)
+	if err != nil {
+		t.Fatalf("template error: %v", err)
+	}
+	expected := "Tokyo IEPL 01 | ⬇️ 12.00MB/s NF:JP AI:JP"
+	if name != expected {
+		t.Errorf("Expected %q, got %q", expected, name)
+	}
+}

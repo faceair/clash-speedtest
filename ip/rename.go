@@ -30,6 +30,7 @@ const DefaultNameTemplate = `{{.Flag}} {{.CountryCode}} {{.Index}} | {{.Directio
 
 // NodeNameData is the data passed to the rename template.
 type NodeNameData struct {
+	OriginalName      string // original proxy name before renaming
 	Flag              string // country flag emoji
 	CountryCode       string // e.g. US, HK
 	Index             string // padded number, e.g. 001
@@ -39,12 +40,13 @@ type NodeNameData struct {
 	LatencyMs         string // latency in milliseconds
 	DownloadSpeedMBps string // download MB/s
 	UploadSpeedMBps   string // upload MB/s
+	Unlock            string // compact unlock summary when enabled
 }
 
 // GenerateNodeNameFromTemplate renders name from a text/template. Placeholders:
-// {{.Flag}}, {{.CountryCode}}, {{.Index}}, {{.Direction}}, {{.Speed}}, {{.SpeedUnit}}, {{.LatencyMs}}, {{.DownloadSpeedMBps}}, {{.UploadSpeedMBps}}.
+// {{.OriginalName}}, {{.Flag}}, {{.CountryCode}}, {{.Index}}, {{.Direction}}, {{.Speed}}, {{.SpeedUnit}}, {{.LatencyMs}}, {{.DownloadSpeedMBps}}, {{.UploadSpeedMBps}}, {{.Unlock}}.
 // If template is empty, DefaultNameTemplate is used. On execute error, falls back to default format.
-func GenerateNodeNameFromTemplate(tmpl string, countryCode string, latency time.Duration, downloadSpeed, uploadSpeed float64, nameCount map[string]int) (string, error) {
+func GenerateNodeNameFromTemplate(tmpl string, countryCode string, latency time.Duration, downloadSpeed, uploadSpeed float64, nameCount map[string]int, extras ...NodeNameData) (string, error) {
 	if tmpl == "" {
 		tmpl = DefaultNameTemplate
 	}
@@ -53,6 +55,10 @@ func GenerateNodeNameFromTemplate(tmpl string, countryCode string, latency time.
 		return "", err
 	}
 	data := buildNodeNameData(countryCode, latency, downloadSpeed, uploadSpeed, nameCount)
+	if len(extras) > 0 {
+		data.OriginalName = extras[0].OriginalName
+		data.Unlock = extras[0].Unlock
+	}
 	var buf bytes.Buffer
 	if err := t.Execute(&buf, data); err != nil {
 		// fallback to default format so caller does not double-increment nameCount

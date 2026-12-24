@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/faceair/clash-speedtest/unlock"
 	"github.com/metacubex/mihomo/adapter"
 	"github.com/metacubex/mihomo/adapter/provider"
 	"github.com/metacubex/mihomo/common/convert"
@@ -36,6 +37,7 @@ type Config struct {
 	UploadSize       int
 	Timeout          time.Duration
 	Concurrent       int
+	Parallel         int
 	MaxLatency       time.Duration
 	MaxPacketLoss    float64
 	MinDownloadSpeed float64
@@ -43,7 +45,17 @@ type Config struct {
 	Mode             SpeedMode
 	OutputPath       string
 	UserAgent        string // optional; empty means use default (mihomo kernel UA)
+	UnlockPlatforms  []unlock.Platform
+	UnlockTimeout    time.Duration
 }
+
+const (
+	latencyProbeCount        = 6
+	latencyProbeInterval     = 100 * time.Millisecond
+	latencyProbeMaxTimeout   = 3 * time.Second
+	latencyEarlyStopFailures = 3
+	defaultUnlockTimeout     = 5 * time.Second
+)
 
 type serverMode int
 
@@ -200,6 +212,39 @@ type serverTarget struct {
 	downloadURL string
 }
 
+type dialGate struct {
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+}
+
+func (g *dialGate) enter() bool {
+	if g == nil {
+		return true
+	}
+	g.mu.Lock()
+	if g.closed {
+		g.mu.Unlock()
+		return false
+	}
+	g.wg.Add(1)
+	g.mu.Unlock()
+	return true
+}
+
+func (g *dialGate) leave() {
+	if g != nil {
+		g.wg.Done()
+	}
+}
+
+func (g *dialGate) closeAndWait() {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+	g.wg.Wait()
+}
+
 type SpeedTester struct {
 	config        *Config
 	configProxy   *configProxyResolver
@@ -213,6 +258,12 @@ type SpeedTester struct {
 func New(config *Config) (*SpeedTester, error) {
 	if config.Concurrent <= 0 {
 		config.Concurrent = 1
+	}
+	if config.Parallel <= 0 {
+		config.Parallel = 1
+	}
+	if config.UnlockTimeout <= 0 {
+		config.UnlockTimeout = defaultUnlockTimeout
 	}
 	if config.DownloadSize < 0 {
 		config.DownloadSize = 100 * 1024 * 1024
@@ -646,35 +697,167 @@ func (st *SpeedTester) TestProxies(proxies map[string]*CProxy, tester func(resul
 	})
 }
 
+type namedProxy struct {
+	name  string
+	proxy *CProxy
+}
+
+type dnsBatch struct {
+	dns   *proxyDNS
+	items []namedProxy
+}
+
+func groupProxiesByDNS(proxies map[string]*CProxy) []dnsBatch {
+	names := make([]string, 0, len(proxies))
+	for name := range proxies {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	batches := make([]dnsBatch, 0, 1)
+	for _, name := range names {
+		proxy := proxies[name]
+		var dns *proxyDNS
+		if proxy != nil {
+			dns = proxy.dns
+		}
+		if len(batches) == 0 || batches[len(batches)-1].dns != dns {
+			batches = append(batches, dnsBatch{dns: dns})
+		}
+		last := &batches[len(batches)-1]
+		last.items = append(last.items, namedProxy{name: name, proxy: proxy})
+	}
+	return batches
+}
+
 func (st *SpeedTester) TestProxiesUntil(proxies map[string]*CProxy, tester func(result *Result) bool) {
-	defer (*proxyDNS)(nil).apply()
-	for name, proxy := range proxies {
-		if !tester(st.testProxy(name, proxy)) {
+	if len(proxies) == 0 {
+		return
+	}
+	parallel := st.config.Parallel
+	if parallel <= 0 {
+		parallel = 1
+	}
+	for _, batch := range groupProxiesByDNS(proxies) {
+		if !st.runDNSBatch(batch, parallel, tester) {
 			return
 		}
 	}
 }
 
+func (st *SpeedTester) runDNSBatch(batch dnsBatch, parallel int, tester func(result *Result) bool) bool {
+	// mihomo resolves proxy hostnames through global resolver slots, so we apply
+	// each config's DNS once per batch and run concurrent workers only within it.
+	proxyDNSMu.Lock()
+	batch.dns.apply()
+	gate := &dialGate{}
+	defer func() {
+		gate.closeAndWait()
+		(*proxyDNS)(nil).apply()
+		proxyDNSMu.Unlock()
+	}()
+
+	if parallel <= 1 || len(batch.items) <= 1 {
+		for _, item := range batch.items {
+			if !tester(st.testProxyCtx(context.Background(), item.name, item.proxy, gate)) {
+				return false
+			}
+		}
+		return true
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	type probeOutcome struct {
+		idx    int
+		result *Result
+	}
+	workerCount := min(parallel, len(batch.items))
+	outcomes := make(chan probeOutcome, workerCount)
+	results := make([]*Result, len(batch.items))
+	ready := make([]bool, len(batch.items))
+	nextDispatch := 0
+	nextEmit := 0
+	inFlight := 0
+	stopped := false
+
+	dispatch := func() {
+		limit := min(len(batch.items), nextEmit+workerCount)
+		for !stopped && inFlight < workerCount && nextDispatch < limit {
+			idx := nextDispatch
+			item := batch.items[idx]
+			nextDispatch++
+			inFlight++
+			go func() {
+				outcomes <- probeOutcome{idx: idx, result: st.testProxyCtx(ctx, item.name, item.proxy, gate)}
+			}()
+		}
+	}
+
+	dispatch()
+	for inFlight > 0 {
+		ev := <-outcomes
+		inFlight--
+		results[ev.idx] = ev.result
+		ready[ev.idx] = true
+		for !stopped && nextEmit < len(batch.items) && ready[nextEmit] {
+			res := results[nextEmit]
+			nextEmit++
+			if !tester(res) {
+				stopped = true
+				cancel()
+			}
+		}
+		dispatch()
+	}
+	return !stopped
+}
+
 func (st *SpeedTester) TestProxy(name string, proxy *CProxy) *Result {
-	defer (*proxyDNS)(nil).apply()
-	return st.testProxy(name, proxy)
+	proxyDNSMu.Lock()
+	var dns *proxyDNS
+	if proxy != nil {
+		dns = proxy.dns
+	}
+	dns.apply()
+	gate := &dialGate{}
+	defer func() {
+		gate.closeAndWait()
+		(*proxyDNS)(nil).apply()
+		proxyDNSMu.Unlock()
+	}()
+	return st.testProxyCtx(context.Background(), name, proxy, gate)
 }
 
 type Result struct {
-	ProxyName     string         `json:"proxy_name"`
-	ProxyType     string         `json:"proxy_type"`
-	ProxyConfig   map[string]any `json:"proxy_config"`
-	Latency       time.Duration  `json:"latency"`
-	Jitter        time.Duration  `json:"jitter"`
-	PacketLoss    float64        `json:"packet_loss"`
-	DownloadSize  float64        `json:"download_size"`
-	DownloadTime  time.Duration  `json:"download_time"`
-	DownloadSpeed float64        `json:"download_speed"`
-	DownloadError string         `json:"download_error"`
-	UploadSize    float64        `json:"upload_size"`
-	UploadTime    time.Duration  `json:"upload_time"`
-	UploadSpeed   float64        `json:"upload_speed"`
-	UploadError   string         `json:"upload_error"`
+	ProxyName     string              `json:"proxy_name"`
+	ProxyType     string              `json:"proxy_type"`
+	ProxyConfig   map[string]any      `json:"proxy_config"`
+	Latency       time.Duration       `json:"latency"`
+	LatencyError  string              `json:"latency_error,omitempty"`
+	Jitter        time.Duration       `json:"jitter"`
+	PacketLoss    float64             `json:"packet_loss"`
+	DownloadSize  float64             `json:"download_size"`
+	DownloadTime  time.Duration       `json:"download_time"`
+	DownloadSpeed float64             `json:"download_speed"`
+	DownloadError string              `json:"download_error"`
+	UploadSize    float64             `json:"upload_size"`
+	UploadTime    time.Duration       `json:"upload_time"`
+	UploadSpeed   float64             `json:"upload_speed"`
+	UploadError   string              `json:"upload_error"`
+	Unlock        *unlock.CheckResult `json:"unlock,omitempty"`
+}
+
+func (r *Result) FormatLatencyError() string {
+	if r.LatencyError == "" {
+		return "N/A"
+	}
+	return r.LatencyError
+}
+
+func (r *Result) FormatUnlock() string {
+	return r.Unlock.Summary()
 }
 
 func (r *Result) FormatDownloadSpeed() string {
@@ -746,7 +929,10 @@ func formatSpeed(bytesPerSecond float64) string {
 }
 
 func (st *SpeedTester) testProxy(name string, proxy *CProxy) *Result {
-	proxy.dns.apply()
+	return st.testProxyCtx(context.Background(), name, proxy, nil)
+}
+
+func (st *SpeedTester) testProxyCtx(ctx context.Context, name string, proxy *CProxy, gate *dialGate) *Result {
 	result := &Result{
 		ProxyName:   name,
 		ProxyType:   proxy.Type().String(),
@@ -754,12 +940,13 @@ func (st *SpeedTester) testProxy(name string, proxy *CProxy) *Result {
 	}
 
 	// 1. 首先进行延迟测试
-	latencyResult := st.testLatency(proxy, st.config.MaxLatency)
+	latencyResult := st.testLatency(ctx, proxy, st.config.MaxLatency, gate)
 	result.Latency = latencyResult.avgLatency
+	result.LatencyError = latencyResult.lastError
 	result.Jitter = latencyResult.jitter
 	result.PacketLoss = latencyResult.packetLoss
 
-	if st.mode.IsFast() || result.PacketLoss == 100 {
+	if result.PacketLoss == 100 || ctx.Err() != nil {
 		return result
 	}
 	if st.config.OutputPath != "" && st.config.MaxPacketLoss < 100 && latencyResult.packetLoss > st.config.MaxPacketLoss {
@@ -769,66 +956,83 @@ func (st *SpeedTester) testProxy(name string, proxy *CProxy) *Result {
 		return result
 	}
 
-	// 2. 并发进行下载测试，按需进行上传测试
+	// 2. 非 fast 模式下并发进行下载测试，按需进行上传测试
+	if !st.mode.IsFast() {
+		var wg sync.WaitGroup
 
-	var wg sync.WaitGroup
-
-	downloadSummary := newTransferSummary()
-	var uploadSummary *transferSummary
-	if st.mode.UploadEnabled() {
-		uploadSummary = newTransferSummary()
-	}
-
-	downloadChunkSize := st.config.DownloadSize / st.config.Concurrent
-	if downloadChunkSize > 0 {
-		downloadResults := make(chan *downloadResult, st.config.Concurrent)
-
-		for i := 0; i < st.config.Concurrent; i++ {
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				downloadResults <- st.testDownload(proxy, downloadChunkSize, st.config.Timeout)
-			}()
+		downloadSummary := newTransferSummary()
+		var uploadSummary *transferSummary
+		if st.mode.UploadEnabled() {
+			uploadSummary = newTransferSummary()
 		}
-		wg.Wait()
 
-		for range st.config.Concurrent {
-			if dr := <-downloadResults; dr != nil {
-				downloadSummary.add(dr)
-			}
-		}
-		close(downloadResults)
+		downloadChunkSize := st.config.DownloadSize / st.config.Concurrent
+		if downloadChunkSize > 0 {
+			downloadResults := make(chan *downloadResult, st.config.Concurrent)
 
-		result.DownloadSize, result.DownloadTime, result.DownloadSpeed, result.DownloadError = applyTransferSummary(downloadSummary)
-
-		if st.config.OutputPath != "" && st.config.MinDownloadSpeed > 0 && result.DownloadSpeed < st.config.MinDownloadSpeed {
-			return result
-		}
-	}
-
-	if st.mode.UploadEnabled() {
-		uploadChunkSize := st.config.UploadSize / st.config.Concurrent
-		if uploadChunkSize > 0 {
-			uploadResults := make(chan *downloadResult, st.config.Concurrent)
-
-			for i := 0; i < st.config.Concurrent; i++ {
+			for range st.config.Concurrent {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					uploadResults <- st.testUpload(proxy, uploadChunkSize, st.config.Timeout)
+					downloadResults <- st.testDownload(ctx, proxy, downloadChunkSize, st.config.Timeout, gate)
 				}()
 			}
 			wg.Wait()
 
-			for i := 0; i < st.config.Concurrent; i++ {
-				if ur := <-uploadResults; ur != nil {
-					uploadSummary.add(ur)
+			for range st.config.Concurrent {
+				if dr := <-downloadResults; dr != nil {
+					downloadSummary.add(dr)
 				}
 			}
-			close(uploadResults)
+			close(downloadResults)
 
-			result.UploadSize, result.UploadTime, result.UploadSpeed, result.UploadError = applyTransferSummary(uploadSummary)
+			result.DownloadSize, result.DownloadTime, result.DownloadSpeed, result.DownloadError = applyTransferSummary(downloadSummary)
+
+			if ctx.Err() != nil {
+				return result
+			}
+			if st.config.OutputPath != "" && st.config.MinDownloadSpeed > 0 && result.DownloadSpeed < st.config.MinDownloadSpeed {
+				return result
+			}
 		}
+
+		if st.mode.UploadEnabled() {
+			uploadChunkSize := st.config.UploadSize / st.config.Concurrent
+			if uploadChunkSize > 0 {
+				uploadResults := make(chan *downloadResult, st.config.Concurrent)
+
+				for range st.config.Concurrent {
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						uploadResults <- st.testUpload(ctx, proxy, uploadChunkSize, st.config.Timeout, gate)
+					}()
+				}
+				wg.Wait()
+
+				for range st.config.Concurrent {
+					if ur := <-uploadResults; ur != nil {
+						uploadSummary.add(ur)
+					}
+				}
+				close(uploadResults)
+
+				result.UploadSize, result.UploadTime, result.UploadSpeed, result.UploadError = applyTransferSummary(uploadSummary)
+			}
+		}
+	}
+
+	// 3. 仅对通过基础筛选的存活节点执行流媒体解锁检测
+	if len(st.config.UnlockPlatforms) > 0 && ctx.Err() == nil {
+		unlockTimeout := st.config.UnlockTimeout
+		if unlockTimeout <= 0 {
+			unlockTimeout = defaultUnlockTimeout
+		}
+		unlockCtx, cancel := context.WithTimeout(ctx, unlockTimeout)
+		defer cancel()
+		client := st.createClient(proxy, unlockTimeout, gate)
+		defer client.CloseIdleConnections()
+		result.Unlock = unlock.Check(unlockCtx, client, st.config.UnlockPlatforms)
 	}
 
 	return result
@@ -838,34 +1042,59 @@ type latencyResult struct {
 	avgLatency time.Duration
 	jitter     time.Duration
 	packetLoss float64
+	lastError  string
 }
 
-func (st *SpeedTester) testLatency(proxy constant.Proxy, minLatency time.Duration) *latencyResult {
-	client := st.createClient(proxy, minLatency)
+func resolveLatencyProbeTimeout(maxLatency time.Duration) time.Duration {
+	if maxLatency <= 0 || maxLatency > latencyProbeMaxTimeout {
+		return latencyProbeMaxTimeout
+	}
+	return maxLatency
+}
+
+func (st *SpeedTester) testLatency(ctx context.Context, proxy constant.Proxy, maxLatency time.Duration, gate *dialGate) *latencyResult {
+	client := st.createClient(proxy, resolveLatencyProbeTimeout(maxLatency), gate)
 	defer client.CloseIdleConnections()
 
-	latencies := make([]time.Duration, 0, 6)
+	latencies := make([]time.Duration, 0, latencyProbeCount)
 	failedPings := 0
+	lastError := ""
 
-	for range 6 {
-		time.Sleep(100 * time.Millisecond)
+	for range latencyProbeCount {
+		select {
+		case <-ctx.Done():
+			res := calculateLatencyStats(latencies, failedPings)
+			res.lastError = lastError
+			return res
+		case <-time.After(latencyProbeInterval):
+		}
 
 		start := time.Now()
-		req, err := http.NewRequest(http.MethodHead, st.downloadURL, nil)
+		req, err := http.NewRequestWithContext(ctx, http.MethodHead, st.downloadURL, nil)
 		if err != nil {
 			failedPings++
-			continue
+			lastError = err.Error()
+		} else {
+			resp, err := client.Do(req)
+			if err != nil {
+				failedPings++
+				lastError = err.Error()
+			} else {
+				resp.Body.Close()
+				latencies = append(latencies, time.Since(start))
+			}
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			failedPings++
-			continue
+
+		if len(latencies) == 0 && failedPings >= latencyEarlyStopFailures {
+			break
 		}
-		resp.Body.Close()
-		latencies = append(latencies, time.Since(start))
 	}
 
-	return calculateLatencyStats(latencies, failedPings)
+	res := calculateLatencyStats(latencies, failedPings)
+	if len(latencies) == 0 {
+		res.lastError = lastError
+	}
+	return res
 }
 
 type downloadResult struct {
@@ -953,8 +1182,8 @@ func (s *transferSummary) averageDuration() time.Duration {
 	return s.totalDuration / time.Duration(s.successCount)
 }
 
-func (st *SpeedTester) testDownload(proxy constant.Proxy, size int, timeout time.Duration) *downloadResult {
-	client := st.createClient(proxy, timeout)
+func (st *SpeedTester) testDownload(ctx context.Context, proxy constant.Proxy, size int, timeout time.Duration, gate *dialGate) *downloadResult {
+	client := st.createClient(proxy, timeout, gate)
 	defer client.CloseIdleConnections()
 
 	start := time.Now()
@@ -965,7 +1194,7 @@ func (st *SpeedTester) testDownload(proxy constant.Proxy, size int, timeout time
 		downloadURL = fmt.Sprintf("%s/__down?bytes=%d", st.serverBaseURL, size)
 	}
 
-	req, err := http.NewRequest(http.MethodGet, downloadURL, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
 	if err != nil {
 		return &downloadResult{
 			error: fmt.Sprintf("create download request for %s failed: %v", downloadURL, err),
@@ -995,19 +1224,22 @@ func (st *SpeedTester) testDownload(proxy constant.Proxy, size int, timeout time
 	}
 }
 
-func (st *SpeedTester) testUpload(proxy constant.Proxy, size int, timeout time.Duration) *downloadResult {
-	client := st.createClient(proxy, timeout)
+func (st *SpeedTester) testUpload(ctx context.Context, proxy constant.Proxy, size int, timeout time.Duration, gate *dialGate) *downloadResult {
+	client := st.createClient(proxy, timeout, gate)
 	defer client.CloseIdleConnections()
 
 	reader := NewZeroReader(size)
 	uploadURL := fmt.Sprintf("%s/__up", st.serverBaseURL)
 
 	start := time.Now()
-	resp, err := client.Post(
-		uploadURL,
-		"application/octet-stream",
-		reader,
-	)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, uploadURL, reader)
+	if err != nil {
+		return &downloadResult{
+			error: fmt.Sprintf("create upload request for %s failed: %v", uploadURL, err),
+		}
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := client.Do(req)
 	if err != nil {
 		return &downloadResult{
 			error: fmt.Sprintf("upload request to %s failed: %v, spent %s", uploadURL, err, time.Since(start)),
@@ -1027,11 +1259,15 @@ func (st *SpeedTester) testUpload(proxy constant.Proxy, size int, timeout time.D
 	}
 }
 
-func (st *SpeedTester) createClient(proxy constant.Proxy, timeout time.Duration) *http.Client {
+func (st *SpeedTester) createClient(proxy constant.Proxy, timeout time.Duration, gate *dialGate) *http.Client {
 	return &http.Client{
 		Timeout: timeout,
 		Transport: &http.Transport{
 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if !gate.enter() {
+					return nil, context.Canceled
+				}
+				defer gate.leave()
 				host, port, err := net.SplitHostPort(addr)
 				if err != nil {
 					return nil, err
@@ -1050,13 +1286,14 @@ func (st *SpeedTester) createClient(proxy constant.Proxy, timeout time.Duration)
 }
 
 func calculateLatencyStats(latencies []time.Duration, failedPings int) *latencyResult {
-	result := &latencyResult{
-		packetLoss: float64(failedPings) / 6.0 * 100,
-	}
-
+	result := &latencyResult{}
 	if len(latencies) == 0 {
+		if failedPings > 0 {
+			result.packetLoss = 100
+		}
 		return result
 	}
+	result.packetLoss = float64(failedPings) / float64(latencyProbeCount) * 100
 
 	// 计算平均延迟
 	var total time.Duration

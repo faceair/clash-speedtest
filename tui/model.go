@@ -55,6 +55,7 @@ type tuiModel struct {
 	flushScheduled bool
 	detailHeight   int
 	warnings       []string
+	showUnlock     bool
 	perf           *perfTracker
 	retestAll      func(chan<- *speedtester.Result)
 	retestOne      func(string, chan<- *speedtester.Result)
@@ -139,6 +140,17 @@ func NewTUIModel(mode speedtester.SpeedMode, totalProxies int, resultChannel cha
 // shown below the results table.
 func (m *tuiModel) SetWarnings(warnings []string) {
 	m.warnings = warnings
+}
+
+// SetShowUnlock enables the compact unlock column when streaming unlock checks are active.
+func (m *tuiModel) SetShowUnlock(show bool) {
+	if m.showUnlock == show {
+		return
+	}
+	m.showUnlock = show
+	m.baseHeaders = output.GetHeadersWithUnlock(m.mode, show)
+	m.updateTableHeaders()
+	m.updateTableRows()
 }
 
 func (m *tuiModel) SetRetestCallbacks(

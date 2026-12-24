@@ -15,7 +15,7 @@ func (m *tuiModel) updateTableRows() {
 	defer m.perf.record(perfEventRows, len(m.results), start)
 	rows := make([]table.Row, len(m.results))
 	for i, result := range m.results {
-		rows[i] = output.FormatRow(result, m.mode, i)
+		rows[i] = output.FormatRowWithUnlock(result, m.mode, i, m.showUnlock)
 	}
 	m.table.SetRows(rows)
 	m.syncSelection()
@@ -25,13 +25,14 @@ func (m *tuiModel) updateTableHeaders() {
 	if len(m.baseHeaders) == 0 {
 		return
 	}
-	columns := buildColumns(addSortIndicators(m.baseHeaders, m.sortColumn, m.sortAscending), m.windowWidth, m.mode)
+	columns := buildColumns(addSortIndicators(m.baseHeaders, m.sortColumn, m.sortAscending), m.windowWidth, m.mode, m.showUnlock)
 	m.table.SetColumns(columns)
 }
 
-func buildColumns(headers []string, width int, mode speedtester.SpeedMode) []table.Column {
+func buildColumns(headers []string, width int, mode speedtester.SpeedMode, showUnlock ...bool) []table.Column {
+	withUnlock := len(showUnlock) > 0 && showUnlock[0]
 	columns := make([]table.Column, len(headers))
-	widths := calculateColumnWidths(width, mode)
+	widths := calculateColumnWidths(width, mode, withUnlock)
 	for i, h := range headers {
 		columnWidth := 10
 		if i < len(widths) {
@@ -42,13 +43,19 @@ func buildColumns(headers []string, width int, mode speedtester.SpeedMode) []tab
 	return columns
 }
 
-func calculateColumnWidths(width int, mode speedtester.SpeedMode) []int {
+func calculateColumnWidths(width int, mode speedtester.SpeedMode, showUnlock ...bool) []int {
+	withUnlock := len(showUnlock) > 0 && showUnlock[0]
 	columnPadding := 2
 	columnCount := 7
 	if mode.IsFast() {
 		columnCount = 4
 	} else if mode.UploadEnabled() {
 		columnCount = 8
+	}
+	unlockWidth := 20
+	minUnlockWidth := 8
+	if withUnlock {
+		columnCount++
 	}
 	windowWidth := width
 	availableWidth := width
@@ -61,17 +68,29 @@ func calculateColumnWidths(width int, mode speedtester.SpeedMode) []int {
 		typeWidth := 12
 		latencyWidth := 10
 		if windowWidth <= 0 {
-			return []int{indexWidth, 30, typeWidth, latencyWidth}
+			widths := []int{indexWidth, 30, typeWidth, latencyWidth}
+			if withUnlock {
+				widths = append(widths, unlockWidth)
+			}
+			return widths
 		}
 		minIndexWidth := 4
 		minNameWidth := 4
 		minTypeWidth := 6
 		minLatencyWidth := 6
 		fixedWidth := indexWidth + typeWidth + latencyWidth
+		if withUnlock {
+			fixedWidth += unlockWidth
+		}
 		nameWidth := max(minNameWidth, availableWidth-fixedWidth)
 		widths := []int{indexWidth, nameWidth, typeWidth, latencyWidth}
 		minWidths := []int{minIndexWidth, minNameWidth, minTypeWidth, minLatencyWidth}
 		shrinkOrder := []int{1, 3, 2, 0}
+		if withUnlock {
+			widths = append(widths, unlockWidth)
+			minWidths = append(minWidths, minUnlockWidth)
+			shrinkOrder = []int{1, 4, 3, 2, 0}
+		}
 		return shrinkWidthsToFit(windowWidth, columnPadding, widths, minWidths, shrinkOrder)
 	}
 
@@ -83,10 +102,14 @@ func calculateColumnWidths(width int, mode speedtester.SpeedMode) []int {
 	downloadWidth := 16
 	uploadWidth := 16
 	if windowWidth <= 0 {
+		widths := []int{indexWidth, 30, typeWidth, latencyWidth, jitterWidth, lossWidth, downloadWidth}
 		if mode.UploadEnabled() {
-			return []int{indexWidth, 30, typeWidth, latencyWidth, jitterWidth, lossWidth, downloadWidth, uploadWidth}
+			widths = append(widths, uploadWidth)
 		}
-		return []int{indexWidth, 30, typeWidth, latencyWidth, jitterWidth, lossWidth, downloadWidth}
+		if withUnlock {
+			widths = append(widths, unlockWidth)
+		}
+		return widths
 	}
 	minIndexWidth := 4
 	minNameWidth := 4
@@ -98,17 +121,33 @@ func calculateColumnWidths(width int, mode speedtester.SpeedMode) []int {
 	minUploadWidth := 6
 	if mode.UploadEnabled() {
 		fixedWidth := indexWidth + typeWidth + latencyWidth + jitterWidth + lossWidth + downloadWidth + uploadWidth
+		if withUnlock {
+			fixedWidth += unlockWidth
+		}
 		nameWidth := max(minNameWidth, availableWidth-fixedWidth)
 		widths := []int{indexWidth, nameWidth, typeWidth, latencyWidth, jitterWidth, lossWidth, downloadWidth, uploadWidth}
 		minWidths := []int{minIndexWidth, minNameWidth, minTypeWidth, minLatencyWidth, minJitterWidth, minLossWidth, minDownloadWidth, minUploadWidth}
 		shrinkOrder := []int{1, 6, 7, 4, 5, 3, 2, 0}
+		if withUnlock {
+			widths = append(widths, unlockWidth)
+			minWidths = append(minWidths, minUnlockWidth)
+			shrinkOrder = []int{1, 8, 6, 7, 4, 5, 3, 2, 0}
+		}
 		return shrinkWidthsToFit(windowWidth, columnPadding, widths, minWidths, shrinkOrder)
 	}
 	fixedWidth := indexWidth + typeWidth + latencyWidth + jitterWidth + lossWidth + downloadWidth
+	if withUnlock {
+		fixedWidth += unlockWidth
+	}
 	nameWidth := max(minNameWidth, availableWidth-fixedWidth)
 	widths := []int{indexWidth, nameWidth, typeWidth, latencyWidth, jitterWidth, lossWidth, downloadWidth}
 	minWidths := []int{minIndexWidth, minNameWidth, minTypeWidth, minLatencyWidth, minJitterWidth, minLossWidth, minDownloadWidth}
 	shrinkOrder := []int{1, 6, 4, 5, 3, 2, 0}
+	if withUnlock {
+		widths = append(widths, unlockWidth)
+		minWidths = append(minWidths, minUnlockWidth)
+		shrinkOrder = []int{1, 7, 6, 4, 5, 3, 2, 0}
+	}
 	return shrinkWidthsToFit(windowWidth, columnPadding, widths, minWidths, shrinkOrder)
 }
 

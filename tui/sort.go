@@ -56,13 +56,21 @@ func (m *tuiModel) compareResults(a, b *speedtester.Result) int {
 	case 3:
 		return compareDuration(a.Latency, b.Latency)
 	case 4:
+		if m.mode.IsFast() {
+			return strings.Compare(a.FormatUnlock(), b.FormatUnlock())
+		}
 		return compareDuration(a.Jitter, b.Jitter)
 	case 5:
 		return compareFloat(a.PacketLoss, b.PacketLoss)
 	case 6:
 		return compareFloat(a.DownloadSpeed, b.DownloadSpeed)
 	case 7:
-		return compareFloat(a.UploadSpeed, b.UploadSpeed)
+		if m.mode.UploadEnabled() {
+			return compareFloat(a.UploadSpeed, b.UploadSpeed)
+		}
+		return strings.Compare(a.FormatUnlock(), b.FormatUnlock())
+	case 8:
+		return strings.Compare(a.FormatUnlock(), b.FormatUnlock())
 	default:
 		return 0
 	}

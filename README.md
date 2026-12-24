@@ -67,7 +67,15 @@ Usage of clash-speedtest:
   -timeout duration
         timeout for testing proxies (default 5s)
   -concurrent int
-        download concurrent size (default 4)
+        per-node download/upload concurrent connections (default 4)
+  -parallel int
+        number of proxies tested in parallel (1 tests sequentially) (default 1)
+  -unlock string
+        comma-separated streaming/AI platforms to check (netflix,youtube,disney,openai,claude,tiktok,all)
+  -unlock-require string
+        require these platforms to be fully unlocked for output filtering and early-stop
+  -unlock-timeout duration
+        timeout for per-node unlock checks (default 5s)
   -output string
         output config file path (default "")
   -max-latency duration
@@ -82,6 +90,8 @@ Usage of clash-speedtest:
         stop testing after this many results pass filters (0 disables)
   -rename
         rename nodes with IP location and speed
+  -rename-template string
+        name template for renaming (Go text/template). Placeholders: {{.OriginalName}}, {{.Flag}}, {{.CountryCode}}, {{.Index}}, {{.Direction}}, {{.Speed}}, {{.SpeedUnit}}, {{.LatencyMs}}, {{.DownloadSpeedMBps}}, {{.UploadSpeedMBps}}, {{.Unlock}}. Empty = default format
   -fast
         fast mode (alias for --speed-mode fast)
   -gist-token string
@@ -151,6 +161,11 @@ Premium|广港|IEPL|05                        	3.87MB/s    	249.00ms
 
 # 9. 上传到 GitHub 仓库指定分支与路径
 > clash-speedtest -c config.yaml -output result.yaml -repo-token "ghp_xxx" -repo-address "https://github.com/user/repo" -repo-file-path "configs/subscriptions/result.yaml" -repo-branch "main"
+
+# 10. 节点级并发测速 + 流媒体/AI 解锁检测 + 保留原名重命名
+> clash-speedtest -c config.yaml -parallel 8 -unlock netflix,youtube,disney,openai,claude,tiktok -unlock-require netflix,openai -output result.yaml -rename-template '{{.OriginalName}} | {{.Direction}} {{.Speed}}{{.SpeedUnit}} {{.Unlock}}'
+# -parallel 控制同时测速的节点数（默认 1，顺序输出保持稳定）；-concurrent 控制单节点内的下载/上传并发连接数
+# -unlock 仅在节点通过基础筛选后执行，默认关闭；-unlock-require 可同时作用于 -output 筛选与 -early-stop
 ```
 
 ## GitHub Token 创建与权限
