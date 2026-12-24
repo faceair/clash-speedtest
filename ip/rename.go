@@ -76,7 +76,7 @@ func buildNodeNameData(countryCode string, latency time.Duration, downloadSpeed,
 	speed := downloadSpeed
 	direction := "⬇️"
 	speedUnit := "MB/s"
-	if downloadSpeed <= 0 {
+	if downloadSpeed <= 0 && uploadSpeed > 0 {
 		speed = uploadSpeed
 		direction = "⬆️"
 	}

@@ -104,6 +104,12 @@ func TestProbesWithMockServers(t *testing.T) {
 			_, _ = w.Write([]byte(`{"region":"JP"}`))
 		case "/err-home":
 			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/cf-home":
+			w.Header().Set("Cf-Mitigated", "challenge")
+			w.WriteHeader(http.StatusForbidden)
+		case "/disney-header":
+			w.Header().Set("region", "us")
+			w.WriteHeader(http.StatusOK)
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -144,5 +150,18 @@ func TestProbesWithMockServers(t *testing.T) {
 	oaiErr := Check(context.Background(), srv.Client(), []Platform{PlatformOpenAI})
 	if oaiErr.Results[0].Status != StatusError {
 		t.Fatalf("expected 503 homepage to return error, got %+v", oaiErr.Results[0])
+	}
+
+	claudeTraceURL = srv.URL + "/oai-trace"
+	claudeHomeURL = srv.URL + "/cf-home"
+	clCF := Check(context.Background(), srv.Client(), []Platform{PlatformClaude})
+	if clCF.Results[0].Status != StatusError || clCF.Results[0].Reason != "cloudflare challenge" {
+		t.Fatalf("expected cloudflare challenge to return error instead of blocked, got %+v", clCF.Results[0])
+	}
+
+	disneyHomeURL = srv.URL + "/disney-header"
+	disneyHeader := Check(context.Background(), srv.Client(), []Platform{PlatformDisney})
+	if disneyHeader.Results[0].Status != StatusUnlocked || disneyHeader.Results[0].Region != "US" {
+		t.Fatalf("expected disney region header to yield US, got %+v", disneyHeader.Results[0])
 	}
 }

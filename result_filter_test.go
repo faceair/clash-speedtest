@@ -66,6 +66,21 @@ func TestResultFilterMatch(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects dead nodes even with maxPacketLoss 100", func(t *testing.T) {
+		filter := resultFilter{
+			mode:             speedtester.SpeedModeFast,
+			maxLatency:       time.Second,
+			maxPacketLoss:    100,
+			minDownloadSpeed: 0,
+		}
+		dead := validResult()
+		dead.Latency = 0
+		dead.PacketLoss = 100
+		if filter.Match(dead) {
+			t.Fatalf("expected dead node to be rejected by resultFilter")
+		}
+	})
+
 	t.Run("full mode filters by upload speed", func(t *testing.T) {
 		filter := baseFilter
 		filter.mode = speedtester.SpeedModeFull

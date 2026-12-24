@@ -34,6 +34,9 @@ func (f resultFilter) Match(result *speedtester.Result) bool {
 	if result == nil {
 		return false
 	}
+	if result.PacketLoss >= 100 || result.Latency <= 0 {
+		return false
+	}
 	if f.maxLatency > 0 && result.Latency > f.maxLatency {
 		return false
 	}

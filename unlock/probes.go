@@ -224,6 +224,9 @@ func probeDisney(ctx context.Context, client *http.Client) Result {
 			return Result{Status: StatusUnlocked, Region: strings.ToUpper(c.Value)}
 		}
 	}
+	if region := strings.TrimSpace(resp.Header.Get("region")); len(region) == 2 {
+		return Result{Status: StatusUnlocked, Region: strings.ToUpper(region)}
+	}
 	if strings.Contains(lowerBody, "disney+") || strings.Contains(lowerBody, "disneyplus") {
 		return Result{Status: StatusUnlocked}
 	}
@@ -292,6 +295,9 @@ func probeTraceAndHome(
 			res.Region = loc
 		}
 		return res
+	}
+	if strings.EqualFold(homeResp.Header.Get("Cf-Mitigated"), "challenge") {
+		return Result{Status: StatusError, Region: loc, Reason: "cloudflare challenge"}
 	}
 	if homeResp.StatusCode == http.StatusForbidden {
 		return Result{Status: StatusBlocked, Region: loc, Reason: "HTTP 403"}
