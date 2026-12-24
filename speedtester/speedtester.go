@@ -162,6 +162,7 @@ func resolveServerTarget(rawURL string) (*serverTarget, error) {
 type CProxy struct {
 	constant.Proxy
 	Config map[string]any
+	dns    *proxyDNS
 }
 
 type RawConfig struct {
@@ -197,6 +198,11 @@ func (st *SpeedTester) LoadProxies() (map[string]*CProxy, error) {
 		if err := yaml.Unmarshal(body, rawCfg); err != nil {
 			return nil, fmt.Errorf("unable to parse config at path %s: %w, body: %s", configPath, err, body)
 		}
+		configDNS, err := newProxyDNS(body)
+		if err != nil {
+			log.Printf("failed to initialize dns config for %s: %s, fallback to system dns", configPath, err)
+			configDNS = nil
+		}
 		proxies := make(map[string]*CProxy)
 		proxiesConfig := rawCfg.Proxies
 		providersConfig := rawCfg.Providers
@@ -210,13 +216,13 @@ func (st *SpeedTester) LoadProxies() (map[string]*CProxy, error) {
 			if _, exist := proxies[proxy.Name()]; exist {
 				return nil, fmt.Errorf("proxy %s is the duplicate name", proxy.Name())
 			}
-			proxies[proxy.Name()] = &CProxy{Proxy: proxy, Config: config}
+			proxies[proxy.Name()] = &CProxy{Proxy: proxy, Config: config, dns: configDNS}
 		}
 		for name, config := range providersConfig {
 			if name == provider.ReservedName {
 				return nil, fmt.Errorf("can not defined a provider called `%s`", provider.ReservedName)
 			}
-			pd, err := provider.ParseProxyProvider(name, config)
+			pd, err := provider.ParseProxyProvider(name, config, nil)
 			if err != nil {
 				return nil, fmt.Errorf("parse proxy provider %s error: %w", name, err)
 			}
@@ -247,6 +253,7 @@ func (st *SpeedTester) LoadProxies() (map[string]*CProxy, error) {
 				proxies[fmt.Sprintf("[%s] %s", name, proxy.Name())] = &CProxy{
 					Proxy:  proxy,
 					Config: pdProxies[proxy.Name()],
+					dns:    configDNS,
 				}
 			}
 		}
@@ -367,6 +374,7 @@ func (st *SpeedTester) TestProxies(proxies map[string]*CProxy, tester func(resul
 }
 
 func (st *SpeedTester) TestProxiesUntil(proxies map[string]*CProxy, tester func(result *Result) bool) {
+	defer (*proxyDNS)(nil).apply()
 	for name, proxy := range proxies {
 		if !tester(st.testProxy(name, proxy)) {
 			return
@@ -460,6 +468,7 @@ func formatSpeed(bytesPerSecond float64) string {
 }
 
 func (st *SpeedTester) testProxy(name string, proxy *CProxy) *Result {
+	proxy.dns.apply()
 	result := &Result{
 		ProxyName:   name,
 		ProxyType:   proxy.Type().String(),

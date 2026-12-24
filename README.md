@@ -7,6 +7,7 @@ Features:
 2. 支持 Proxies 和 Proxy Provider 中定义的全部类型代理节点，兼容性跟 Mihomo 一致
 3. 不依赖额外的 Clash/Mihomo 进程实例，单一工具即可完成测试
 4. 代码简单而且开源，不发布构建好的二进制文件，保证你的节点安全
+5. 支持读取配置中的 `dns` 段（包括 `nameserver` / `nameserver-policy` / `proxy-server-nameserver` / `proxy-server-nameserver-policy` / `direct-nameserver` / `fallback` / `hosts` 等），测速时按配置解析节点服务器域名；DNS 解析直接复用 mihomo 内核配置解析，随内核升级自动兼容
 
 <img width="1346" height="682" alt="Image" src="https://github.com/user-attachments/assets/9fea1d47-251f-4c49-b059-05b5962d4e72" />
 
@@ -28,6 +29,12 @@ rules:
 # 错误
 > clash-speedtest -c 'https://domain.com/api/v1/client/subscribe?token=secret&flag=meta'
 ```
+
+### DNS 配置支持
+- 直接使用 mihomo 的 `config.UnmarshalRawConfig` / `config.ParseRawConfig` 解析 `dns` 段，支持的字段与所用 mihomo 内核版本保持一致；Dependabot 会自动更新 mihomo 依赖，CI 会运行测试验证兼容性；其中的字段覆盖测试会在内核新增 DNS 字段时失败，提醒同步映射。
+- 支持 `nameserver`、`nameserver-policy`、`default-nameserver`、`proxy-server-nameserver`、`proxy-server-nameserver-policy`、`direct-nameserver`、`direct-nameserver-follow-policy`、`fallback`/`fallback-filter`（domain/ipcidr）、`prefer-h3`、`ipv6`、缓存配置、`hosts`/`use-system-hosts` 等解析相关选项。
+- 本工具只使用 DNS 解析器，不会启动入站 DNS 服务，因此 `listen`、`enhanced-mode`、`fake-ip-*` 等仅对 mihomo 入站 DNS 生效的选项会被忽略。
+- 为避免加载 geodata/rule-provider，`nameserver-policy` 与 `proxy-server-nameserver-policy` 中的 `geosite:` / `rule-set:` 条件以及 `fallback-filter` 的 `geoip` / `geosite` 会被跳过并输出日志（纯域名与 `ipcidr` 条件仍生效）。
 
 ## 使用方法
 
